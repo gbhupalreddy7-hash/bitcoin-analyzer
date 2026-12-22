@@ -1,0 +1,166 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Bitcoin Analyzer</title>
+<style>
+body{margin:0 auto;padding:12px;background:#0f1420;color:#e6e9ef;font:14px system-ui,sans-serif;max-width:1000px}
+h1{font-size:18px;margin:0 0 10px}
+.row{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:8px}
+input,select,button{background:#1b2333;color:#e6e9ef;border:1px solid #34405a;border-radius:6px;padding:9px;font-size:14px}
+input{flex:1;min-width:160px}
+button{background:#2563eb;border:0;cursor:pointer}
+#status{color:#9aa6bd;margin:6px 0}
+#demo{background:#5b4300;padding:8px;border-radius:6px}
+#sigbox{border-radius:8px;padding:12px;margin:8px 0;background:#1b2333;font-size:15px;line-height:1.5}
+.buy{border-left:6px solid #22c55e}.sell{border-left:6px solid #ef4444}.wait{border-left:6px solid #9aa6bd}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px;margin:8px 0}
+.card{background:#1b2333;border-radius:8px;padding:10px}
+.card b{display:block;font-size:17px;margin-top:4px}
+canvas{width:100%;display:block;background:#141b2a;border-radius:8px;margin-bottom:8px}
+small{color:#9aa6bd}
+</style>
+</head>
+<body>
+<h1>Bitcoin Analyzer (BTC/USD)</h1>
+<div class="row">
+<input id="key" type="password" placeholder="Twelve Data API key">
+<select id="tf"><option value="5min">5 min</option><option value="15min" selected>15 min</option><option value="1h">1 hour</option></select>
+<button id="start">Start live</button>
+<button id="alerts">Sound on</button>
+</div>
+<div id="demo">DEMO MODE: prices are made up. Enter your API key and tap Start live.</div>
+<div id="status"></div>
+<div id="sigbox" class="wait">Loading...</div>
+<div class="cards">
+<div class="card">Price<b id="price">-</b></div>
+<div class="card">Trend (EMA)<b id="trend">-</b></div>
+<div class="card">RSI 14<b id="rsi">-</b></div>
+<div class="card">MACD<b id="macd">-</b></div>
+<div class="card">ATR (typical move)<b id="atr">-</b></div>
+</div>
+<small>Yellow line = EMA 20, blue line = EMA 50. Dashed lines: white = Entry, red = Stop loss (SL), green = Take profit (TP). Arrows mark EMA crosses.</small>
+<canvas id="c1" height="340"></canvas>
+<small>RSI (70 = overbought, 30 = oversold)</small>
+<canvas id="c2" height="110"></canvas>
+<small>MACD 12, 26, 9</small>
+<canvas id="c3" height="110"></canvas>
+<p><small>Rules-based suggestions only, not financial advice. Bitcoin is very volatile and a stop loss can be hit quickly. This app does not place trades.</small></p>
+<script>
+const $=id=>document.getElementById(id);
+const RM=70;
+let timer=null,sound=false,lastAlert=null,audio=null,run=0,data=[],res=null;
+
+function ema(a,n){const k=2/(n+1),out=Array(a.length).fill(null);let s=0,c=0,prev=null;
+ for(let i=0;i<a.length;i++){if(a[i]==null)continue;
+  if(prev==null){s+=a[i];if(++c===n)prev=s/n;}else prev=a[i]*k+prev*(1-k);
+  out[i]=prev;}
+ return out;}
+function rsi(a,n=14){const out=Array(a.length).fill(null);let g=0,l=0;
+ for(let i=1;i<a.length;i++){const d=a[i]-a[i-1],up=Math.max(d,0),dn=Math.max(-d,0);
+  if(i<=n){g+=up/n;l+=dn/n;}else{g=(g*(n-1)+up)/n;l=(l*(n-1)+dn)/n;}
+  if(i>=n)out[i]=l===0?(g===0?50:100):100-100/(1+g/l);}
+ return out;}
+function atr(d,n=14){const tr=d.map((x,i)=>i==0?x.h-x.l:Math.max(x.h-x.l,Math.abs(x.h-d[i-1].c),Math.abs(x.l-d[i-1].c)));
+ const out=Array(d.length).fill(null);let s=0;
+ for(let i=0;i<d.length;i++){if(i<n){s+=tr[i];if(i==n-1)out[i]=s/n;}else out[i]=(out[i-1]*(n-1)+tr[i])/n;}
+ return out;}
+
+function analyse(d){
+ const c=d.map(x=>x.c),e20=ema(c,20),e50=ema(c,50),r=rsi(c),f=ema(c,12),s=ema(c,26),
+ m=c.map((_,i)=>s[i]==null?null:f[i]-s[i]),sg=ema(m,9),h=m.map((v,i)=>sg[i]==null?null:v-sg[i]),
+ a=atr(d,14),cross=[],last=d.length-2; // the newest candle is still forming, so it is not used
+ for(let i=1;i<=last;i++){if(e50[i-1]==null||e50[i]==null)continue;
+  const was=e20[i-1]-e50[i-1],now=e20[i]-e50[i];
+  if(was<=0&&now>0)cross.push({i,type:'BUY'});
+  if(was>=0&&now<0)cross.push({i,type:'SELL'});}
+ const o={c,e20,e50,r,m,sg,h,a,cross,last};
+ o.sig=setup(d,o);
+ return o;}
+
+function setup(d,o){
+ const L=o.last,A=o.a[L],R=o.r[L],M=o.h[L],price=d[d.length-1].c;
+ const recent=o.cross.filter(k=>k.i>=L-2),k=recent[recent.length-1];
+ if(!k||A==null||R==null)return{side:'WAIT',text:'No fresh EMA crossover in the last 3 closed candles. Wait for one.'};
+ if(k.type==='BUY'){
+  if(R>=70)return{side:'WAIT',text:'Bullish crossover, but RSI is overbought (70 or higher). Entering now is risky.'};
+  if(M==null||M<=0)return{side:'WAIT',text:'Bullish crossover, but MACD does not confirm it yet.'};
+  return{side:'BUY',entry:price,sl:price-1.5*A,tp:price+3*A,time:d[k.i].t};}
+ if(R<=30)return{side:'WAIT',text:'Bearish crossover, but RSI is oversold (30 or lower). Entering now is risky.'};
+ if(M==null||M>=0)return{side:'WAIT',text:'Bearish crossover, but MACD does not confirm it yet.'};
+ return{side:'SELL',entry:price,sl:price+1.5*A,tp:price-3*A,time:d[k.i].t};}
+
+function canvas(id){const el=$(id),w=el.clientWidth,H=+(el.dataset.h||(el.dataset.h=el.getAttribute('height'))),p=devicePixelRatio||1;
+ el.width=w*p;el.height=H*p;el.style.height=H+'px';const g=el.getContext('2d');g.scale(p,p);g.font='11px system-ui';return{g,w,H};}
+function line(g,a,from,x,y,col){g.strokeStyle=col;g.lineWidth=1.5;g.beginPath();let on=false;
+ for(let i=from;i<a.length;i++){if(a[i]==null)continue;const X=x(i),Y=y(a[i]);on?g.lineTo(X,Y):g.moveTo(X,Y);on=true;}g.stroke();}
+function level(g,w,Y,text){g.strokeStyle='#34405a';g.lineWidth=1;g.beginPath();g.moveTo(0,Y);g.lineTo(w-RM,Y);g.stroke();g.fillStyle='#9aa6bd';g.fillText(text,w-RM+4,Y+4);}
+
+function draw(){if(!data.length)return;
+ let {g,w,H}=canvas('c1');const n=Math.min(data.length,Math.max(40,Math.floor((w-RM)/7))),from=data.length-n,
+ step=(w-RM)/n,x=i=>(i-from+.5)*step,view=data.slice(from),sg=res.sig;
+ let lo=Math.min(...view.map(d=>d.l)),hi=Math.max(...view.map(d=>d.h));
+ if(sg.side!=='WAIT'){lo=Math.min(lo,sg.sl,sg.tp);hi=Math.max(hi,sg.sl,sg.tp);}
+ const pad=(hi-lo)*.08||1;lo-=pad;hi+=pad;
+ const y=v=>H-18-(v-lo)/(hi-lo)*(H-24);
+ for(let k=0;k<5;k++){const v=lo+(hi-lo)*(k+.5)/5;level(g,w,y(v),Math.round(v).toLocaleString('en-US'));}
+ view.forEach((d,j)=>{const X=x(from+j),col=d.c>=d.o?'#22c55e':'#ef4444';g.strokeStyle=g.fillStyle=col;g.lineWidth=1;
+  g.beginPath();g.moveTo(X,y(d.h));g.lineTo(X,y(d.l));g.stroke();
+  g.fillRect(X-step*.35,y(Math.max(d.o,d.c)),step*.7,Math.max(1,Math.abs(y(d.o)-y(d.c))));});
+ line(g,res.e20,from,x,y,'#facc15');line(g,res.e50,from,x,y,'#60a5fa');
+ res.cross.filter(k=>k.i>=from).forEach(k=>{const b=k.type==='BUY';g.fillStyle=b?'#22c55e':'#ef4444';g.font='16px system-ui';
+  g.fillText(b?'▲':'▼',x(k.i)-7,b?y(data[k.i].l)+16:y(data[k.i].h)-5);});
+ if(sg.side!=='WAIT'){g.font='11px system-ui';
+  [[sg.entry,'#e6e9ef','ENTRY'],[sg.sl,'#ef4444','SL'],[sg.tp,'#22c55e','TP']].forEach(([v,col,t])=>{
+   g.setLineDash([6,4]);g.strokeStyle=col;g.lineWidth=1.2;g.beginPath();g.moveTo(0,y(v));g.lineTo(w-RM,y(v));g.stroke();g.setLineDash([]);
+   g.fillStyle=col;g.fillText(t+' '+Math.round(v).toLocaleString('en-US'),6,y(v)-4);});}
+ g.font='11px system-ui';g.fillStyle='#9aa6bd';g.fillText(view[0].t,4,H-5);const end=view[n-1].t;g.fillText(end,w-RM-g.measureText(end).width,H-5);
+ ({g,w,H}=canvas('c2'));const yr=v=>H-5-v/100*(H-10);level(g,w,yr(70),'70');level(g,w,yr(30),'30');line(g,res.r,from,x,yr,'#c084fc');
+ ({g,w,H}=canvas('c3'));const all=[...res.m,...res.sg,...res.h].filter(v=>v!=null).map(Math.abs),mx=Math.max(...all,1e-6),ym=v=>H/2-v/mx*(H/2-5);
+ level(g,w,ym(0),'0');for(let i=from;i<data.length;i++){const v=res.h[i];if(v==null)continue;g.fillStyle=v>=0?'#166534':'#7f1d1d';
+  g.fillRect(x(i)-step*.35,Math.min(ym(0),ym(v)),step*.7,Math.abs(ym(v)-ym(0)));}
+ line(g,res.m,from,x,ym,'#60a5fa');line(g,res.sg,from,x,ym,'#fb923c');}
+
+function update(d,live){data=d;res=analyse(d);const i=d.length-1,last=d[i];
+ $('price').textContent='$'+Math.round(last.c).toLocaleString('en-US');
+ $('trend').textContent=res.e50[i]==null?'-':res.e20[i]>res.e50[i]?'Up':'Down';
+ const r=res.r[i];$('rsi').textContent=r==null?'-':r.toFixed(1)+(r>70?' high':r<30?' low':'');
+ $('macd').textContent=res.h[i]==null?'-':res.h[i]>0?'Bullish':'Bearish';
+ $('atr').textContent=res.a[i]==null?'-':'$'+Math.round(res.a[i]).toLocaleString('en-US');
+ const s=res.sig,box=$('sigbox');
+ if(s.side==='WAIT'){box.className='wait';box.innerHTML='<b>WAIT</b><br>'+s.text;}
+ else{box.className=s.side==='BUY'?'buy':'sell';
+  const f=v=>'$'+Math.round(v).toLocaleString('en-US');
+  box.innerHTML='<b>'+s.side+' SETUP</b><br>Entry near '+f(s.entry)+'<br>Stop loss (SL): '+f(s.sl)+'<br>Take profit (TP): '+f(s.tp)+'<br>Reward is about 2x the risk.<br><small>The rules are met, but the decision to trade is yours.</small>';}
+ if(live&&s.side!=='WAIT'){const id=s.side+s.time;
+  if(lastAlert!==null&&id!==lastAlert){beep();if(navigator.vibrate)navigator.vibrate(400);$('status').textContent='NEW '+s.side+' setup';}
+  lastAlert=id;}
+ draw();}
+function beep(){if(!sound||!audio)return;const o=audio.createOscillator();o.connect(audio.destination);o.frequency.value=880;o.start();o.stop(audio.currentTime+.4);}
+
+async function load(id){
+ const q=new URLSearchParams({symbol:'BTC/USD',interval:$('tf').value,outputsize:300,timezone:'Asia/Kolkata',apikey:$('key').value.trim()});
+ try{const j=await(await fetch('https://api.twelvedata.com/time_series?'+q)).json();
+  if(id!==run)return;
+  if(!j.values)throw new Error(j.message||'No data received');
+  $('demo').style.display='none';
+  $('status').textContent='Live. Updated '+new Date().toLocaleTimeString()+'. Newest candle: '+j.values[0].datetime+' IST';
+  update(j.values.map(v=>({t:v.datetime,o:+v.open,h:+v.high,l:+v.low,c:+v.close})).reverse(),true);
+ }catch(e){if(id===run)$('status').textContent='Error: '+e.message+' (old data may be showing)';}}
+
+$('start').onclick=()=>{if(!$('key').value.trim()){$('status').textContent='Enter your API key first';return;}
+ try{localStorage.setItem('tdkey',$('key').value.trim())}catch(e){}
+ clearInterval(timer);lastAlert=null;const id=++run;$('status').textContent='Loading...';
+ load(id);timer=setInterval(()=>{if(!document.hidden)load(id)},60000);};
+$('tf').onchange=()=>{if(timer)$('start').onclick();};
+$('alerts').onclick=()=>{sound=!sound;audio=audio||new(window.AudioContext||window.webkitAudioContext)();audio.resume();$('alerts').textContent=sound?'Sound off':'Sound on';beep();};
+addEventListener('resize',draw);
+try{$('key').value=localStorage.getItem('tdkey')||''}catch(e){}
+
+let p=90000,seed=7;const rnd=()=>(seed=(seed*16807)%2147483647)/2147483647;
+update(Array.from({length:300},(_,i)=>{const o=p;p+=(rnd()-.5)*300+Math.sin(i/25)*40;
+ return{t:'Demo '+String(i).padStart(3,'0')+':00',o,c:p,h:Math.max(o,p)+rnd()*80,l:Math.min(o,p)-rnd()*80};}),false);
+</script>
+</body>
+</html>
